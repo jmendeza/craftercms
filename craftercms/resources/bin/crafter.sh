@@ -498,11 +498,14 @@ function doBackup() {
   # MySQL Dump
   if [ -d "$MARIADB_DATA_DIR" ]; then
     # Start DB if necessary
-    DB_STARTED=false
+    local DB_STARTED=false
+    local DB_PID=""
+    local DUMP_EXIT_CODE=0
     if [ -z $(getPidByPort "$MARIADB_PORT") ]; then
       mkdir -p "$CRAFTER_BIN_DIR/dbms"
       banner "Starting DB"
       java -jar -DmariaDB4j.port=$MARIADB_PORT -DmariaDB4j.baseDir="$CRAFTER_BIN_DIR/dbms" -DmariaDB4j.dataDir="$MARIADB_DATA_DIR" "$CRAFTER_BIN_DIR"/mariaDB4j-app.jar &
+      DB_PID=$!
       "$CRAFTER_BIN_DIR"/wait-for-it.sh -h "$MARIADB_HOST" -p "$MARIADB_PORT" -t $MARIADB_TCP_TIMEOUT
       DB_STARTED=true
     fi
@@ -512,14 +515,15 @@ function doBackup() {
     export MYSQL_PWD=$MARIADB_ROOT_PASSWD
     "$CRAFTER_BIN_DIR"/dbms/bin/mariadb-dump --databases crafter --user=$MARIADB_ROOT_USER --host=$MARIADB_HOST --port=$MARIADB_PORT --protocol=tcp --routines > "$tempFolder/crafter.sql"
     "$CRAFTER_BIN_DIR"/dbms/bin/mariadb-dump --user=$MARIADB_ROOT_USER --password=$MARIADB_ROOT_PASSWD --host=$MARIADB_HOST --port=$MARIADB_PORT --protocol=tcp --skip-add-drop-table --no-create-info --insert-ignore --complete-insert mysql user db global_priv -r $tempFolder/users.sql
-    abortOnError
+    DUMP_EXIT_CODE=$?
 
     if [ "$DB_STARTED" = true ]; then
-      # Stop DB
-      banner "Stopping DB"
-      kill $(cat mariadb4j.pid)
-      sleep 10
+      # Stop the DB this function started, also when the dump failed, so it doesn't block the next start
+      stopTemporaryDb "$DB_PID"
     fi
+
+    (exit $DUMP_EXIT_CODE)
+    abortOnError
   fi
 
   # ZIP git repos
@@ -672,9 +676,12 @@ function doRestore() {
   # Restore DB
   if [ -f "$tempFolder/crafter.sql" ]; then
     mkdir -p "$MARIADB_DATA_DIR"
+    local DB_PID=""
+    local RESTORE_EXIT_CODE=0
     #Start DB
     banner "Starting DB"
     java -jar -DmariaDB4j.port=$MARIADB_PORT -DmariaDB4j.baseDir="$CRAFTER_BIN_DIR/dbms" -DmariaDB4j.dataDir="$MARIADB_DATA_DIR" $CRAFTER_BIN_DIR/mariaDB4j-app.jar &
+    DB_PID=$!
     $CRAFTER_BIN_DIR/wait-for-it.sh -h "$MARIADB_HOST" -p "$MARIADB_PORT" -t $MARIADB_TCP_TIMEOUT
 
     # Import
@@ -686,12 +693,13 @@ function doRestore() {
     else
       cecho "Users backup does not exists. Skipping restore users\n" "warning"
     fi
-    abortOnError
+    RESTORE_EXIT_CODE=$?
 
-    # Stop DB
-    banner "Stopping DB"
-    kill $(cat mariadb4j.pid)
-    sleep 10
+    # Stop the DB this function started, also when the import failed, so it doesn't block the next start
+    stopTemporaryDb "$DB_PID"
+
+    (exit $RESTORE_EXIT_CODE)
+    abortOnError
   fi
 
   rm -r "$tempFolder"
