@@ -88,6 +88,11 @@ export CATALINA_TMPDIR=${CATALINA_TMPDIR:="$CRAFTER_TEMP_DIR/tomcat"}
 export GIT_CONFIG_NOSYSTEM=${GIT_CONFIG_NOSYSTEM:="true"}
 
 # -------------------- Per-installation generated values --------------------
+# A leftover lock directory is stale after 5 seconds. The waiter retries for 8 seconds
+# so a start that finds a recent leftover lock waits until it is stale and clears it.
+_CRAFTER_LOCK_STALE_SECONDS=5
+_CRAFTER_LOCK_WAIT_TRIES=80
+
 # Generates <bytes> random bytes as lowercase hex.
 _crafter_random_hex() {
   local bytes="$1"
@@ -141,7 +146,7 @@ _crafter_ensure_env_file() {
         fi
         _crafter_clear_stale_lock "$lockDir"
         tries=$((tries + 1))
-        if [ "$tries" -gt 50 ]; then
+        if [ "$tries" -gt "$_CRAFTER_LOCK_WAIT_TRIES" ]; then
           rm -f "$tmpFile"
           exit 1
         fi
@@ -193,14 +198,15 @@ _crafter_defer_secret_setup() {
   [ "${CRAFTER_DEFER_SECRET_SETUP:-}" = "true" ]
 }
 
-# A lock directory left behind by a killed process is treated as stale after 10 seconds.
+# A lock directory left behind by a killed process is treated as stale after
+# $_CRAFTER_LOCK_STALE_SECONDS seconds.
 _crafter_lock_is_stale() {
   local lockDir="$1"
   local now mtime
   [ -d "$lockDir" ] || return 1
   now=$(date +%s)
   mtime=$(stat -c %Y "$lockDir" 2>/dev/null || stat -f %m "$lockDir" 2>/dev/null || echo "$now")
-  [ $((now - mtime)) -ge 10 ]
+  [ $((now - mtime)) -ge "$_CRAFTER_LOCK_STALE_SECONDS" ]
 }
 
 _crafter_clear_stale_lock() {
