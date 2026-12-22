@@ -133,11 +133,13 @@ _crafter_ensure_env_file() {
     chmod 600 "$tmpFile" || { rm -f "$tmpFile"; exit 1; }
     if [ -e "$filePath" ] && [ ! -s "$filePath" ]; then
       tries=0
+      _crafter_clear_stale_lock "$lockDir"
       while ! mkdir "$lockDir" 2>/dev/null; do
         if [ -s "$filePath" ]; then
           rm -f "$tmpFile"
           exit 0
         fi
+        _crafter_clear_stale_lock "$lockDir"
         tries=$((tries + 1))
         if [ "$tries" -gt 50 ]; then
           rm -f "$tmpFile"
@@ -185,6 +187,30 @@ _crafter_read_env_value() {
   sed -n "s/^${key}=//p" "$filePath" | head -n 1
 }
 
+# Backup and restore set this so a fresh data directory can be archived or restored
+# before configuration encryption values are present.
+_crafter_defer_secret_setup() {
+  [ "${CRAFTER_DEFER_SECRET_SETUP:-}" = "true" ]
+}
+
+# A lock directory left behind by a killed process is treated as stale after 10 seconds.
+_crafter_lock_is_stale() {
+  local lockDir="$1"
+  local now mtime
+  [ -d "$lockDir" ] || return 1
+  now=$(date +%s)
+  mtime=$(stat -c %Y "$lockDir" 2>/dev/null || stat -f %m "$lockDir" 2>/dev/null || echo "$now")
+  [ $((now - mtime)) -ge 10 ]
+}
+
+_crafter_clear_stale_lock() {
+  local lockDir="$1"
+  if _crafter_lock_is_stale "$lockDir"; then
+    echo "WARNING: Removing stale lock directory $lockDir" >&2
+    rmdir "$lockDir" 2>/dev/null || rm -rf "$lockDir"
+  fi
+}
+
 # -------------------- Management tokens ----------------
 # Send these values in the X-Crafter-Management-Token header.
 # Engine and Deployer management APIs still accept ?token=.
@@ -193,7 +219,7 @@ _crafter_read_env_value() {
 # are generated once on first start and stored in CRAFTER_MANAGEMENT_TOKENS_FILE (mode 0600).
 export CRAFTER_MANAGEMENT_TOKENS_FILE=${CRAFTER_MANAGEMENT_TOKENS_FILE:="$CRAFTER_DATA_DIR/security/management-tokens.env"}
 if [ -z "${ENGINE_MANAGEMENT_TOKEN:-}" ] || [ -z "${DEPLOYER_MANAGEMENT_TOKEN:-}" ]; then
-  if [ ! -s "$CRAFTER_MANAGEMENT_TOKENS_FILE" ]; then
+  if [ ! -s "$CRAFTER_MANAGEMENT_TOKENS_FILE" ] && ! _crafter_defer_secret_setup; then
     _engine_mgmt=$(_crafter_random_hex 32) &&
     _deployer_mgmt=$(_crafter_random_hex 32) &&
     _crafter_ensure_env_file "$CRAFTER_MANAGEMENT_TOKENS_FILE" "$(printf 'ENGINE_MANAGEMENT_TOKEN=%s\nDEPLOYER_MANAGEMENT_TOKEN=%s' "$_engine_mgmt" "$_deployer_mgmt")"
@@ -204,11 +230,13 @@ if [ -z "${ENGINE_MANAGEMENT_TOKEN:-}" ] || [ -z "${DEPLOYER_MANAGEMENT_TOKEN:-}
     [ -z "${DEPLOYER_MANAGEMENT_TOKEN:-}" ] && DEPLOYER_MANAGEMENT_TOKEN=$(_crafter_read_env_value "$CRAFTER_MANAGEMENT_TOKENS_FILE" DEPLOYER_MANAGEMENT_TOKEN)
   fi
 fi
-for _token_var in ENGINE_MANAGEMENT_TOKEN DEPLOYER_MANAGEMENT_TOKEN; do
-  if [ -z "${!_token_var:-}" ]; then
-    echo "WARNING: $_token_var is empty; management requests for that component will be rejected." >&2
-  fi
-done
+if ! _crafter_defer_secret_setup; then
+  for _token_var in ENGINE_MANAGEMENT_TOKEN DEPLOYER_MANAGEMENT_TOKEN; do
+    if [ -z "${!_token_var:-}" ]; then
+      echo "WARNING: $_token_var is empty; management requests for that component will be rejected." >&2
+    fi
+  done
+fi
 unset _token_var
 export ENGINE_MANAGEMENT_TOKEN DEPLOYER_MANAGEMENT_TOKEN
 # Token sent to Studio when listing sites. Must match STUDIO_SITE_MANAGEMENT_TOKEN on authoring.
@@ -226,6 +254,8 @@ if [ -z "${CRAFTER_ENCRYPTION_KEY:-}" ] || [ -z "${CRAFTER_ENCRYPTION_SALT:-}" ]
       echo "WARNING: Existing installation data detected at $CRAFTER_DATA_DIR/repos without $CRAFTER_ENCRYPTION_FILE." >&2
       echo "WARNING: Writing previous default configuration encryption key and salt to $CRAFTER_ENCRYPTION_FILE to preserve existing encrypted values. Set CRAFTER_ENCRYPTION_KEY and CRAFTER_ENCRYPTION_SALT explicitly to match authoring when rotating keys." >&2
       _crafter_ensure_env_file "$CRAFTER_ENCRYPTION_FILE" "$(printf 'CRAFTER_ENCRYPTION_KEY=%s\nCRAFTER_ENCRYPTION_SALT=%s' 'zEtRii1jWUuUUB0W' 'DgGN9xhq3GOn6zxg')"
+    elif _crafter_defer_secret_setup; then
+      :
     else
       echo "ERROR: CRAFTER_ENCRYPTION_KEY and CRAFTER_ENCRYPTION_SALT are not set on this fresh delivery installation." >&2
       echo "ERROR: Delivery must use the same configuration encryption key and salt as authoring." >&2
@@ -240,8 +270,12 @@ if [ -z "${CRAFTER_ENCRYPTION_KEY:-}" ] || [ -z "${CRAFTER_ENCRYPTION_SALT:-}" ]
   fi
 fi
 if [ -z "${CRAFTER_ENCRYPTION_KEY:-}" ] || [ -z "${CRAFTER_ENCRYPTION_SALT:-}" ]; then
-  echo "ERROR: CRAFTER_ENCRYPTION_KEY and CRAFTER_ENCRYPTION_SALT must be non-empty. Check permissions on $CRAFTER_ENCRYPTION_FILE or set the environment variables." >&2
-  return 1 2>/dev/null || exit 1
+  if _crafter_defer_secret_setup; then
+    echo "WARNING: CRAFTER_ENCRYPTION_KEY and CRAFTER_ENCRYPTION_SALT are not set; continuing because backup and restore do not require them." >&2
+  else
+    echo "ERROR: CRAFTER_ENCRYPTION_KEY and CRAFTER_ENCRYPTION_SALT must be non-empty. Check permissions on $CRAFTER_ENCRYPTION_FILE or set the environment variables." >&2
+    return 1 2>/dev/null || exit 1
+  fi
 fi
 export CRAFTER_ENCRYPTION_KEY CRAFTER_ENCRYPTION_SALT
 
